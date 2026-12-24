@@ -1,5 +1,6 @@
 package com.putzplan.app.net
 
+import com.putzplan.app.logic.DuplikatErkennung
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
@@ -37,20 +38,31 @@ data class FotoAnalyse(
 )
 
 object FotoPrompt {
-    fun fuerRaum(raum: String, anzahlBilder: Int = 1, bisherigeObjekte: String? = null): String {
+    fun fuerRaum(
+        raum: String,
+        anzahlBilder: Int = 1,
+        bisherigeObjekte: String? = null,
+        vorhandeneRaeume: List<String> = emptyList()
+    ): String {
         val einleitung = if (anzahlBilder > 1)
             "Analysiere die folgenden $anzahlBilder Fotos desselben Raums zusammen (verschiedene Perspektiven/Bereiche). Fasse die Beobachtungen \u00fcber alle Bilder hinweg zusammen."
         else
             "Analysiere das Foto eines Raums (Kontext: Raum \"$raum\")."
-        val vergleich = if (bisherigeObjekte != null)
+
+        val raumKontext = if (vorhandeneRaeume.isNotEmpty())
+            "Bestehende R\u00e4ume des Nutzers: ${vorhandeneRaeume.joinToString(", ")}. Verwende f\u00fcr das Feld \"raum\" bevorzugt genau einen dieser Raumnamen, wenn der Raum passt.\n"
+        else ""
+
+        val vergleich = if (!bisherigeObjekte.isNullOrBlank())
             """Vergleich mit fr\u00fcherer Aufnahme desselben Raums. Bisher erkannte Objekte/Zust\u00e4nde:
-$ bisherigeObjekte
+$bisherigeObjekte
 Erkenne explizit VER\u00c4NDERUNGEN und f\u00fclle das Feld "veraenderungen" mit Eintr\u00e4gen vom Typ "hinzugefuegt" (neu hinzugekommen, z.B. neuer Schrank), "entfernt" (weggefallen, z.B. Schrank entfernt) oder "veraendert" (z.B. M\u00f6bel umgestellt, neuer Verschmutzungsgrad). Wenn nichts Neues erkennbar ist, lasse "veraenderungen" leer.
 """
         else ""
+
         return """
         Du bist ein Experte f\u00fcr Wohnungsreinigung. $einleitung
-        $vergleich
+        $raumKontext$vergleich
         Erkenne sichtbare Objekte, Oberfl\u00e4chen und Verschmutzungen (Staub, Flecken, Kalk, Fett, Unordnung).
         Leite daraus konkrete Reinigungsaufgaben ab. Antworte AUSSCHLIESSLICH als JSON-Objekt mit diesem Schema:
         {
@@ -75,6 +87,55 @@ Erkenne explizit VER\u00c4NDERUNGEN und f\u00fclle das Feld "veraenderungen" mit
         Jede Aufgabe darf nur einmal vorkommen (nicht pro Bild wiederholen).
     """.trimIndent()
     }
+
+    /** Erzeugt den Prompt für die KI-Aufgaben-Ergänzung inkl. bestehender Nutzerräume. */
+    fun fuerErgaenzung(
+        titel: String,
+        raum: String? = null,
+        vorhandeneRaeume: List<String> = emptyList()
+    ): String = buildString {
+        appendLine("Du bist ein praktischer Haushalts- und Reinigungsassistent.")
+        append("Ergänze für die Reinigungsaufgabe \"$titel\"")
+        if (!raum.isNullOrBlank()) append(" im Raum \"$raum\"")
+        appendLine(" realistische Details.")
+        if (vorhandeneRaeume.isNotEmpty()) {
+            appendLine(
+                "Bestehende Räume des Nutzers: ${vorhandeneRaeume.joinToString(", ")}. " +
+                    "Wähle für \"bereich\" bevorzugt genau einen dieser Raumnamen, wenn er passt."
+            )
+        }
+        appendLine("Antworte AUSSCHLIESSLICH als JSON-Objekt mit genau diesem Schema:")
+        appendLine(
+            """
+            {
+              "titel": "$titel",
+              "bereich": "passender Raumname (z.B. Küche, Bad, Wohnen, Flur, Schlafen)",
+              "dauerMin": 15,
+              "hilfsmittel": ["Hilfsmittel 1", "Hilfsmittel 2"],
+              "anleitung": "Kurze, praxisnahe Schritt-für-Schritt-Anleitung (2-3 Sätze)",
+              "intervall": "taeglich|woechentlich|zweiwoechentlich|monatlich|quartal|halbjaehrlich|jaehrlich",
+              "prioritaet": 0.5
+            }
+            """.trimIndent()
+        )
+    }
+
+    /**
+     * Löst den finalen Zielraum nach einer Foto-Analyse sauber auf:
+     * Ignoriert den Platzhalter „Automatisch“, nutzt stattdessen den erkannten Raum
+     * und mappt ihn auf vorhandene Nutzerräume (z. B. „Wohnzimmer“ statt neuem „Wohnen“).
+     */
+    fun loeseZielRaum(
+        erkannt: String,
+        gewaehlt: String?,
+        vorhandeneRaeume: List<String> = emptyList()
+    ): String {
+        val nutzerWahl = gewaehlt?.trim()?.takeIf {
+            it.isNotEmpty() && !it.equals("Automatisch", ignoreCase = true)
+        }
+        val basis = nutzerWahl ?: erkannt.trim().ifBlank { "Sonstiges" }
+        return DuplikatErkennung.findePassendenRaum(basis, vorhandeneRaeume) ?: basis
+    }
 }
 
 class MistralVisionClient(
@@ -89,7 +150,8 @@ class MistralVisionClient(
     suspend fun analysiereFotos(
         raum: String,
         imageDataUrls: List<String>,
-        bisherigeObjekte: String? = null
+        bisherigeObjekte: String? = null,
+        vorhandeneRaeume: List<String> = emptyList()
     ): Result<FotoAnalyse> =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -101,7 +163,15 @@ class MistralVisionClient(
                             put("content", buildJsonArray {
                                 add(buildJsonObject {
                                     put("type", "text")
-                                    put("text", FotoPrompt.fuerRaum(raum, imageDataUrls.size, bisherigeObjekte))
+                                    put(
+                                        "text",
+                                        FotoPrompt.fuerRaum(
+                                            raum = raum,
+                                            anzahlBilder = imageDataUrls.size,
+                                            bisherigeObjekte = bisherigeObjekte,
+                                            vorhandeneRaeume = vorhandeneRaeume
+                                        )
+                                    )
                                 })
                                 imageDataUrls.forEach { url ->
                                     add(buildJsonObject {
@@ -147,32 +217,17 @@ class MistralVisionClient(
         }
 
     /**
-     * 2.6 — KI-Assistent für neue Aufgaben: ergänzt anhand eines Titels (und optional Raums)
-     * sinnvolles Intervall, Dauer, Hilfsmittel und eine kurze Schritt-für-Schritt-Anleitung.
+     * 2.6 / 2.7 — KI-Assistent für neue Aufgaben: ergänzt anhand eines Titels (und optional Raums
+     * sowie bestehender Nutzerräume) realistisches Intervall, Dauer, Hilfsmittel und Anleitung.
      */
-    suspend fun ergaenzeAufgabe(titel: String, raum: String? = null): Result<FotoAufgabe> =
+    suspend fun ergaenzeAufgabe(
+        titel: String,
+        raum: String? = null,
+        vorhandeneRaeume: List<String> = emptyList()
+    ): Result<FotoAufgabe> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val prompt = buildString {
-                    appendLine("Du bist ein praktischer Haushalts- und Reinigungsassistent.")
-                    append("Ergänze für die Reinigungsaufgabe \"$titel\"")
-                    if (!raum.isNullOrBlank()) append(" im Raum \"$raum\"")
-                    appendLine(" realistische Details.")
-                    appendLine("Antworte AUSSCHLIESSLICH als JSON-Objekt mit genau diesem Schema:")
-                    appendLine(
-                        """
-                        {
-                          "titel": "$titel",
-                          "bereich": "passender Raumname (z.B. Küche, Bad, Wohnen, Flur, Schlafen)",
-                          "dauerMin": 15,
-                          "hilfsmittel": ["Hilfsmittel 1", "Hilfsmittel 2"],
-                          "anleitung": "Kurze, praxisnahe Schritt-für-Schritt-Anleitung (2-3 Sätze)",
-                          "intervall": "taeglich|woechentlich|zweiwoechentlich|monatlich|quartal|halbjaehrlich|jaehrlich",
-                          "prioritaet": 0.5
-                        }
-                        """.trimIndent()
-                    )
-                }
+                val prompt = FotoPrompt.fuerErgaenzung(titel, raum, vorhandeneRaeume)
 
                 val requestJson = buildJsonObject {
                     put("model", "mistral-small-latest")

@@ -16,6 +16,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: JDK 17 einrichten
         uses: actions/setup-java@v6
@@ -23,17 +25,20 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Gradle 9.8.2 einrichten
+      - name: Gradle 9.9.4 einrichten
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "9.8.2"
+          gradle-version: "9.9.4"
 
       - name: Gradle-Wrapper generieren
-        run: gradle wrapper --gradle-version 9.8.2 --no-validate-url
+        run: gradle wrapper --gradle-version 9.9.4 --no-validate-url
 
       - name: Version aus Tag extrahieren
         id: version
         run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Unit-Tests ausführen
+        run: ./gradlew testDebugUnitTest --stacktrace
 
       - name: Signierte Release-APK bauen
         env:
