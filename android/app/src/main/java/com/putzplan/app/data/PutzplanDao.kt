@@ -2,9 +2,12 @@ package com.putzplan.app.data
 
 import androidx.room.Dao
 import androidx.room.Insert
+import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import com.putzplan.app.logic.PlanPrognose
 import kotlinx.coroutines.flow.Flow
+import java.time.DayOfWeek
 
 @Dao
 interface PutzplanDao {
@@ -24,6 +27,9 @@ interface PutzplanDao {
     @Insert
     suspend fun insertTasks(tasks: List<Task>)
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertTask(task: Task)
+
     @Update
     suspend fun updateTask(task: Task)
 
@@ -39,6 +45,9 @@ interface PutzplanDao {
     @Query("DELETE FROM history WHERE taskId = :id")
     suspend fun deleteHistoryForTask(id: String)
 
+    @Query("SELECT * FROM history WHERE taskId = :id ORDER BY zeitpunkt ASC")
+    suspend fun historyForTask(id: String): List<HistoryEntry>
+
     @Query("DELETE FROM history WHERE id = :id")
     suspend fun deleteHistoryById(id: Long)
 
@@ -50,6 +59,12 @@ interface PutzplanDao {
 
     @Insert
     suspend fun insertHistory(entry: HistoryEntry)
+
+    @Insert
+    suspend fun insertHistoryReturningId(entry: HistoryEntry): Long
+
+    @Insert
+    suspend fun insertHistoryAll(entries: List<HistoryEntry>)
 
     @Query("SELECT COUNT(*) FROM history WHERE aktion = 'erledigt'")
     suspend fun anzahlErledigt(): Int
@@ -112,5 +127,9 @@ data class Stats(
     val wochenStreak: Int = 0,
     val lieblingsTag: String? = null,
     val lieblingsZeit: String? = null,
-    val gesamtMinutenErledigt: Int = 0
+    val gesamtMinutenErledigt: Int = 0,
+    // 2.7 - Erweiterte Intelligenz & Empfehlungen
+    val empfohlenerWochentag: DayOfWeek? = null,
+    val empfohleneStunde: Int? = null,
+    val zeitGenauigkeit: PlanPrognose.ZeitGenauigkeit? = null
 )

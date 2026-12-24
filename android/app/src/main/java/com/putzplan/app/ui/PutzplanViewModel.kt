@@ -3,32 +3,51 @@ package com.putzplan.app.ui
 import android.app.Application
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.util.Base64
+import android.net.Uri
+import androidx.core.content.pm.PackageInfoCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.putzplan.app.data.BackupManager
+import com.putzplan.app.data.ImportModus
 import com.putzplan.app.data.PutzplanDatabase
 import com.putzplan.app.data.Repository
 import com.putzplan.app.data.Stats
+import com.putzplan.app.data.Task
+import com.putzplan.app.data.UndoSnapshot
+import com.putzplan.app.logic.DuplikatErkennung
+import com.putzplan.app.logic.Konstanten
+import com.putzplan.app.logic.PlanIntelligenz
+import com.putzplan.app.logic.PlanPrognose
+import com.putzplan.app.logic.SaisonLogik
+import com.putzplan.app.logic.VorratsLogik
+import com.putzplan.app.net.BildKonverter
 import com.putzplan.app.net.FotoAnalyse
 import com.putzplan.app.net.FotoAufgabe
+import com.putzplan.app.net.FotoPrompt
 import com.putzplan.app.net.MistralVisionClient
+import com.putzplan.app.notifications.ReminderScheduler
+import com.putzplan.app.ui.theme.ThemeMode
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.time.LocalDate
 
 private fun com.putzplan.app.data.PlanZeile.toZeileUi() = PlanUi.PlanZeileUi(
     id = task.id,
     titel = task.titel,
     raum = task.raum,
     intervallKey = task.intervall,
-    intervallLabel = com.putzplan.app.logic.Konstanten.intervallLabel(task.intervall),
+    intervallLabel = Konstanten.intervallLabel(task.intervall),
     dauerMin = task.dauerMin,
     hilfsmittel = task.hilfsmittel.split(',').filter { it.isNotBlank() },
     anleitung = task.anleitung,
@@ -39,23 +58,42 @@ private fun com.putzplan.app.data.PlanZeile.toZeileUi() = PlanUi.PlanZeileUi(
     durchschnittDauerMin = task.durchschnittDauerMin
 )
 
-private fun com.putzplan.app.data.Plan.toUi() = PlanUi(
-    zeilen = zeilen.map { it.toZeileUi() },
-    spaeterZeilen = spaeterZeilen.map { it.toZeileUi() },
-    vorschlaege = vorschlaege.map { v ->
-        PlanUi.VorschlagUi(
-            taskId = v.taskId,
-            titel = v.titel,
-            raum = v.raum,
-            intervallAktuellLabel = com.putzplan.app.logic.Konstanten.intervallLabel(v.intervallAktuell),
-            intervallVorschlagLabel = com.putzplan.app.logic.Konstanten.intervallLabel(v.intervallVorschlag),
-            begruendung = v.begruendung
-        )
-    },
-    gesamtMinutenOffen = gesamtMinutenOffen,
-    allesErledigt = allesErledigt,
-    lade = false
-)
+private fun com.putzplan.app.data.Plan.toUi(): PlanUi {
+    val zeilenUi = zeilen.map { it.toZeileUi() }
+    val spaeterUi = spaeterZeilen.map { it.toZeileUi() }
+    val besuchsUi = PlanIntelligenz.waehleBesuchsAufgaben(
+        faellig = zeilenUi,
+        spaeter = spaeterUi,
+        tageBisOf = { it.tageBis },
+        raumOf = { it.raum },
+        prioOf = { it.prioritaet }
+    )
+    return PlanUi(
+        zeilen = zeilenUi,
+        spaeterZeilen = spaeterUi,
+        besuchsZeilen = besuchsUi,
+        vorschlaege = vorschlaege.map { v ->
+            PlanUi.VorschlagUi(
+                taskId = v.taskId,
+                titel = v.titel,
+                raum = v.raum,
+                intervallAktuellLabel = Konstanten.intervallLabel(v.intervallAktuell),
+                intervallVorschlagKey = v.intervallVorschlag,
+                intervallVorschlagLabel = Konstanten.intervallLabel(v.intervallVorschlag),
+                begruendung = v.begruendung,
+                erledigtZaehler = v.erledigtZaehler
+            )
+        },
+        gesamtMinutenOffen = gesamtMinutenOffen,
+        allesErledigt = allesErledigt,
+        lade = false,
+        smartRunden = smartRunden,
+        ueberfaelligAnzahl = ueberfaelligAnzahl,
+        kannEntzerren = kannEntzerren,
+        raumFrische = raumFrische,
+        wochenPrognose = wochenPrognose
+    )
+}
 
 private fun com.putzplan.app.data.HistoryEntry.toUi() = HistoryUi(
     id = id,
@@ -66,13 +104,26 @@ private fun com.putzplan.app.data.HistoryEntry.toUi() = HistoryUi(
     zeitpunkt = zeitpunkt
 )
 
+data class SnackbarEvent(
+    val id: Long = System.currentTimeMillis(),
+    val meldung: String,
+    val mitUndo: Boolean = false
+)
+
 data class PlanUi(
     val zeilen: List<PlanZeileUi> = emptyList(),
     val spaeterZeilen: List<PlanZeileUi> = emptyList(),
     val vorschlaege: List<VorschlagUi> = emptyList(),
     val gesamtMinutenOffen: Int = 0,
     val allesErledigt: Boolean = true,
-    val lade: Boolean = true
+    val lade: Boolean = true,
+    // 2.7 - Erweiterte Intelligenz-Daten
+    val besuchsZeilen: List<PlanZeileUi> = emptyList(),
+    val smartRunden: List<PlanIntelligenz.SmartRunde> = emptyList(),
+    val ueberfaelligAnzahl: Int = 0,
+    val kannEntzerren: Boolean = false,
+    val raumFrische: List<PlanPrognose.RaumFrische> = emptyList(),
+    val wochenPrognose: List<PlanPrognose.TagesBelastung> = emptyList()
 ) {
     data class PlanZeileUi(
         val id: String,
@@ -96,7 +147,9 @@ data class PlanUi(
         val raum: String,
         val intervallAktuellLabel: String,
         val intervallVorschlagLabel: String,
-        val begruendung: String
+        val begruendung: String,
+        val intervallVorschlagKey: String = "",
+        val erledigtZaehler: Int = 0
     )
 }
 
@@ -118,15 +171,39 @@ sealed class FotoAnalyseUi {
 
 class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
 
-    private val dao = PutzplanDatabase.get(app).dao()
-    private val repo = Repository(dao)
+    companion object {
+        private val json = Json { ignoreUnknownKeys = true }
+        private const val PREF_THEME_MODE = "theme_mode"
+        private const val PREF_NACHKAUF_SET = "vorrat_nachkaufen"
+        private const val PREF_ABLEHNUNG_PREFIX = "iv_abgelehnt_"
+    }
+
+    private val db = PutzplanDatabase.get(app)
+    private val dao = db.dao()
+    private val repo = Repository(dao, db)
     private val prefs = app.getSharedPreferences("putzplan", Context.MODE_PRIVATE)
+
+    val appVersionName: String = runCatching {
+        app.packageManager.getPackageInfo(app.packageName, 0).versionName
+    }.getOrNull() ?: "2.7.0"
 
     private val _raumFilter = MutableStateFlow("alle")
     val raumFilter: StateFlow<String> = _raumFilter
 
+    val alleTasks: StateFlow<List<Task>> = repo.tasks
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
     val raeume: StateFlow<List<String>> = repo.raeume
-        .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+
+    // 2.7 - Theme-Modus (System / Hell / Dunkel)
+    private val _themeMode = MutableStateFlow(ThemeMode.fromKey(prefs.getString(PREF_THEME_MODE, null)))
+    val themeMode: StateFlow<ThemeMode> = _themeMode
+
+    // 2.7 - Globaler Snackbar- & Undo-State
+    private val _snackbar = MutableStateFlow<SnackbarEvent?>(null)
+    val snackbar: StateFlow<SnackbarEvent?> = _snackbar
+    private var letzterUndoSnapshot: UndoSnapshot? = null
 
     private val _apiKey = MutableStateFlow(prefs.getString("mistral_key", "") ?: "")
     val apiKey: StateFlow<String> = _apiKey
@@ -147,10 +224,43 @@ class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
     private val _stats = MutableStateFlow<Stats?>(null)
     val stats: StateFlow<Stats?> = _stats
 
-    // 2.3 - Saison-/Kontext-Modul
-    val taskTitel: StateFlow<Set<String>> = repo.tasks
+    // 2.3 / 2.7 - Saison-/Kontext-Modul
+    val taskTitel: StateFlow<Set<String>> = alleTasks
         .map { liste -> liste.map { it.titel.trim().lowercase() }.toSet() }
         .stateIn(viewModelScope, SharingStarted.Lazily, emptySet())
+
+    val saisonVorschlaege: StateFlow<List<SaisonLogik.SaisonAufgabe>> = combine(alleTasks, raeume) { tasks, r ->
+        SaisonLogik.offeneSaisonVorschlaege(
+            monat = LocalDate.now().monthValue,
+            vorhandeneTasks = tasks,
+            vorhandeneRaeume = r
+        )
+    }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    // 2.7 - Putzmittel- & Vorrats-Check
+    private val _nachkaufSchluessel = MutableStateFlow(
+        prefs.getStringSet(PREF_NACHKAUF_SET, emptySet())?.toSet() ?: emptySet()
+    )
+
+    val vorrat: StateFlow<List<VorratsLogik.VorratsEintrag>> = combine(alleTasks, _nachkaufSchluessel) { tasks, nachkauf ->
+        VorratsLogik.benoetigteHilfsmittel(
+            tasks = tasks,
+            horizontTage = 7,
+            nachkaufSchluessel = nachkauf
+        )
+    }.stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    // 2.7 - Smarte Erinnerungen (WorkManager)
+    private val _erinnerungAktiv = MutableStateFlow(ReminderScheduler.istAktiv(app))
+    val erinnerungAktiv: StateFlow<Boolean> = _erinnerungAktiv
+
+    private val _erinnerungStunde = MutableStateFlow(ReminderScheduler.gespeicherteStunde(app))
+    val erinnerungStunde: StateFlow<Int> = _erinnerungStunde
+
+    private val _empfohleneErinnerung = MutableStateFlow(
+        PlanPrognose.empfohleneErinnerung(emptyList())
+    )
+    val empfohleneErinnerung: StateFlow<PlanPrognose.ErinnerungsEmpfehlung> = _empfohleneErinnerung
 
     private val _besuchModus = MutableStateFlow(false)
     val besuchModus: StateFlow<Boolean> = _besuchModus
@@ -171,7 +281,40 @@ class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     init {
-        viewModelScope.launch { _stats.value = repo.stats() }
+        aktualisiereStatsUndEmpfehlung()
+    }
+
+    private fun aktualisiereStatsUndEmpfehlung() = viewModelScope.launch {
+        _stats.value = repo.stats()
+        _empfohleneErinnerung.value = PlanPrognose.empfohleneErinnerung(repo.alleErledigtZeitpunkte())
+    }
+
+    private fun zeigeSnackbar(meldung: String, undoSnapshot: UndoSnapshot? = null) {
+        letzterUndoSnapshot = undoSnapshot
+        _snackbar.value = SnackbarEvent(
+            id = System.nanoTime(),
+            meldung = meldung,
+            mitUndo = undoSnapshot != null
+        )
+    }
+
+    fun snackbarSchliessen() {
+        _snackbar.value = null
+    }
+
+    fun undo() = viewModelScope.launch {
+        val snapshot = letzterUndoSnapshot ?: return@launch
+        letzterUndoSnapshot = null
+        _snackbar.value = null
+        if (repo.undo(snapshot)) {
+            aktualisiereStatsUndEmpfehlung()
+            zeigeSnackbar("Rückgängig gemacht")
+        }
+    }
+
+    fun setzeThemeMode(mode: ThemeMode) {
+        prefs.edit().putString(PREF_THEME_MODE, mode.key).apply()
+        _themeMode.value = mode
     }
 
     fun setRaumFilter(raum: String) {
@@ -181,13 +324,57 @@ class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
     fun raumUmbenennen(alt: String, neu: String) = viewModelScope.launch {
         repo.raumUmbenennen(alt, neu)
         if (_raumFilter.value == alt) _raumFilter.value = "alle"
-        _stats.value = repo.stats()
+        aktualisiereStatsUndEmpfehlung()
     }
 
     fun setApiKey(key: String) {
         val k = key.trim()
         prefs.edit().putString("mistral_key", k).apply()
         _apiKey.value = k
+    }
+
+    // 2.7 - Vorrats-Check & Einkaufsliste
+    fun toggleNachkauf(schluessel: String) {
+        val norm = VorratsLogik.normalisiereHilfsmittel(schluessel)
+        val aktuell = _nachkaufSchluessel.value
+        val neu = if (norm in aktuell) aktuell - norm else aktuell + norm
+        prefs.edit().putStringSet(PREF_NACHKAUF_SET, neu).apply()
+        _nachkaufSchluessel.value = neu
+    }
+
+    fun einkaufslisteText(): String = VorratsLogik.einkaufslisteText(vorrat.value)
+
+    // 2.7 - Smarte Erinnerungen
+    fun setzeErinnerung(aktiv: Boolean, stunde: Int = _erinnerungStunde.value) {
+        val sicher = stunde.coerceIn(6, 22)
+        ReminderScheduler.aktualisiere(getApplication(), aktiv, sicher)
+        _erinnerungAktiv.value = aktiv
+        _erinnerungStunde.value = sicher
+    }
+
+    fun uebernehmeErinnerungsEmpfehlung() {
+        val empf = _empfohleneErinnerung.value
+        setzeErinnerung(aktiv = true, stunde = empf.stunde)
+        zeigeSnackbar("Erinnerung aktiv: täglich um %02d:00 Uhr".format(empf.stunde))
+    }
+
+    // 2.7 - Synergie-Knapsack-Helfer für Zeitbudget-Modus
+    fun zeitplanFuerBudget(
+        budgetMin: Int,
+        besuchAktiv: Boolean = _besuchModus.value
+    ): PlanIntelligenz.ZeitplanErgebnis<PlanUi.PlanZeileUi> {
+        val p = plan.value
+        val basis = if (besuchAktiv) p.besuchsZeilen else p.zeilen
+        return PlanIntelligenz.zeitplanMitSynergie(
+            zeilen = basis,
+            budgetMin = budgetMin,
+            prioritaet = { it.prioritaet },
+            dauer = { it.dauerMin },
+            raumOf = { it.raum },
+            hilfsmittelOf = { it.hilfsmittel },
+            spaeterZeilen = p.spaeterZeilen,
+            tageBisOf = { it.tageBis }
+        )
     }
 
     private val _stoppuhr = MutableStateFlow<StoppuhrZustand?>(null)
@@ -221,31 +408,98 @@ class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun erledigt(taskId: String, dauerMin: Int?) = viewModelScope.launch {
-        repo.erledigt(taskId, dauerMin)
-        _stats.value = repo.stats()
+        if (_stoppuhr.value?.taskId == taskId) _stoppuhr.value = null
+        val (abgelehnt, beiErledigt) = leseAblehnung(taskId)
+        val snapshot = repo.erledigt(
+            taskId = taskId,
+            dauerMin = dauerMin,
+            abgelehnteIntervalle = abgelehnt,
+            abgelehntBeiErledigt = beiErledigt
+        )
+        aktualisiereStatsUndEmpfehlung()
+        snapshot?.let { zeigeSnackbar(it.meldung, it) }
     }
 
     fun ueberspringen(taskId: String) = viewModelScope.launch {
-        repo.ueberspringen(taskId)
-        _stats.value = repo.stats()
+        if (_stoppuhr.value?.taskId == taskId) _stoppuhr.value = null
+        val snapshot = repo.ueberspringen(taskId)
+        aktualisiereStatsUndEmpfehlung()
+        snapshot?.let { zeigeSnackbar(it.meldung, it) }
     }
 
-    // 2.2 - Intelligenter Plan: adaptiven Intervall-Vorschlag annehmen/ablehnen
-    fun vorschlagUebernehmen(taskId: String) = viewModelScope.launch {
+    // 2.7 - Urlaubs-Pause & Überfällig-Entzerrung (Avalanche-Breaker)
+    fun pausierePlan(tage: Int) = viewModelScope.launch {
+        val snapshot = repo.pausierePlan(tage)
+        aktualisiereStatsUndEmpfehlung()
+        if (snapshot != null) {
+            zeigeSnackbar(snapshot.meldung, snapshot)
+        } else {
+            zeigeSnackbar("Keine Aufgaben zum Pausieren vorhanden")
+        }
+    }
+
+    fun entzerreUeberfaellige() = viewModelScope.launch {
+        val tag = _stats.value?.empfohlenerWochentag
+        val snapshot = repo.entzerreUeberfaellige(bevorzugterTag = tag)
+        aktualisiereStatsUndEmpfehlung()
+        if (snapshot != null) {
+            zeigeSnackbar(snapshot.meldung, snapshot)
+        } else {
+            zeigeSnackbar("Aktuell keine Entzerrung nötig")
+        }
+    }
+
+    // 2.2 / 2.7 - Adaptive Intervall-Vorschläge (inkl. Ablehnungs-Cooldown)
+    fun vorschlagUebernehmen(taskId: String) = uebernehmeIntervallVorschlag(taskId)
+
+    fun uebernehmeIntervallVorschlag(taskId: String) = viewModelScope.launch {
+        loescheAblehnung(taskId)
         repo.vorschlagUebernehmen(taskId)
+        aktualisiereStatsUndEmpfehlung()
+        zeigeSnackbar("Intervall angepasst")
     }
 
     fun vorschlagAblehnen(taskId: String) = viewModelScope.launch {
+        val vorschlag = plan.value.vorschlaege.firstOrNull { it.taskId == taskId }
+        if (vorschlag != null && vorschlag.intervallVorschlagKey.isNotBlank()) {
+            speichereAblehnung(taskId, vorschlag.intervallVorschlagKey, vorschlag.erledigtZaehler)
+        }
         repo.vorschlagAblehnen(taskId)
     }
 
+    fun intervallVorschlagAblehnen(taskId: String, intervall: String, erledigtAnzahl: Int) = viewModelScope.launch {
+        if (intervall.isNotBlank()) {
+            speichereAblehnung(taskId, intervall, erledigtAnzahl)
+        }
+        repo.vorschlagAblehnen(taskId)
+    }
+
+    private fun speichereAblehnung(taskId: String, intervallKey: String, erledigtAnzahl: Int) {
+        prefs.edit().putString("$PREF_ABLEHNUNG_PREFIX$taskId", "$intervallKey|$erledigtAnzahl").apply()
+    }
+
+    private fun loescheAblehnung(taskId: String) {
+        prefs.edit().remove("$PREF_ABLEHNUNG_PREFIX$taskId").apply()
+    }
+
+    private fun leseAblehnung(taskId: String): Pair<Set<String>, Int?> {
+        val roh = prefs.getString("$PREF_ABLEHNUNG_PREFIX$taskId", null) ?: return emptySet<String>() to null
+        val teile = roh.split('|')
+        val key = teile.getOrNull(0)?.takeIf { it.isNotBlank() } ?: return emptySet<String>() to null
+        val count = teile.getOrNull(1)?.toIntOrNull()
+        return setOf(key) to count
+    }
+
     // 2.3 - Saison-/Kontext-Modul
-    fun saisonTaskAnlegen(a: com.putzplan.app.logic.SaisonLogik.SaisonAufgabe) = viewModelScope.launch {
-        repo.neuTask(
+    fun saisonTaskAnlegen(a: SaisonLogik.SaisonAufgabe) = viewModelScope.launch {
+        val ok = repo.neuTask(
             titel = a.titel, raum = a.raum, intervall = a.intervall, dauerMin = a.dauerMin,
             hilfsmittel = a.hilfsmittel, anleitung = a.anleitung, erstelltAus = "saison"
         )
-        _stats.value = repo.stats()
+        if (ok) {
+            aktualisiereStatsUndEmpfehlung()
+            zeigeSnackbar("„${a.titel}“ in ${a.raum} angelegt")
+        }
     }
 
     fun besuchModusUmschalten() {
@@ -258,9 +512,10 @@ class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
         val pi = runCatching {
             app.packageManager.getPackageInfo(app.packageName, 0)
         }.getOrNull()
+        val versionCodeText = pi?.let { PackageInfoCompat.getLongVersionCode(it).toString() } ?: "?"
         _report.value = repo.reportErstellen(
             appVersion = pi?.versionName ?: "?",
-            versionCode = pi?.versionCode?.toString() ?: "?",
+            versionCode = versionCodeText,
             androidVersion = "Android " + android.os.Build.VERSION.RELEASE +
                 " (SDK " + android.os.Build.VERSION.SDK_INT + ")",
             geraet = android.os.Build.MANUFACTURER + " " + android.os.Build.MODEL,
@@ -272,14 +527,64 @@ class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
         _report.value = null
     }
 
+    // 2.7 - JSON Backup & Restore über Android SAF
+    fun backupDateiname(): String = BackupManager.vorschlagDateiname()
+
+    fun exportiereBackup(uri: Uri) = viewModelScope.launch {
+        val app = getApplication<Application>()
+        val erfolg = runCatching {
+            val payload = BackupManager.exportiereAusDatenbank(db, appVersionName)
+            withContext(Dispatchers.IO) {
+                app.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(payload.toByteArray(Charsets.UTF_8))
+                } ?: error("Datei konnte nicht zum Schreiben geöffnet werden.")
+            }
+        }
+        erfolg.fold(
+            onSuccess = { zeigeSnackbar("Backup erfolgreich gespeichert") },
+            onFailure = { e -> zeigeSnackbar("Backup fehlgeschlagen: ${e.message ?: "Fehler"}") }
+        )
+    }
+
+    fun importiereBackup(uri: Uri, modus: ImportModus = ImportModus.ZUSAMMENFUEHREN) = viewModelScope.launch {
+        val app = getApplication<Application>()
+        val rawResult = withContext(Dispatchers.IO) {
+            runCatching {
+                app.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?: error("Backup-Datei konnte nicht gelesen werden.")
+            }
+        }
+        val raw = rawResult.getOrElse { e ->
+            zeigeSnackbar("Import fehlgeschlagen: ${e.message ?: "Fehler"}")
+            return@launch
+        }
+        BackupManager.importiereInDatenbank(db, raw, modus).fold(
+            onSuccess = { z ->
+                aktualisiereStatsUndEmpfehlung()
+                val teile = buildList {
+                    if (z.tasksNeu > 0) add("${z.tasksNeu} neu")
+                    if (z.tasksAktualisiert > 0) add("${z.tasksAktualisiert} aktualisiert")
+                    if (z.historyImportiert > 0) add("${z.historyImportiert} Verlauf")
+                }
+                val detail = if (teile.isEmpty()) "keine neuen Einträge" else teile.joinToString(", ")
+                zeigeSnackbar("Backup importiert ($detail)")
+            },
+            onFailure = { e ->
+                zeigeSnackbar("Import fehlgeschlagen: ${e.message ?: "Ungültige Datei"}")
+            }
+        )
+    }
+
     fun loeschen(taskId: String) = viewModelScope.launch {
-        repo.loeschen(taskId)
-        _stats.value = repo.stats()
+        if (_stoppuhr.value?.taskId == taskId) _stoppuhr.value = null
+        val snapshot = repo.loeschen(taskId)
+        aktualisiereStatsUndEmpfehlung()
+        snapshot?.let { zeigeSnackbar(it.meldung, it) }
     }
 
     fun historyLoeschen(historyId: Long) = viewModelScope.launch {
         repo.historyLoeschen(historyId)
-        _stats.value = repo.stats()
+        aktualisiereStatsUndEmpfehlung()
     }
 
     fun taskBearbeiten(
@@ -292,7 +597,7 @@ class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
         anleitung: String
     ) = viewModelScope.launch {
         repo.taskBearbeiten(taskId, titel, raum, intervall, dauerMin, hilfsmittel, anleitung)
-        _stats.value = repo.stats()
+        aktualisiereStatsUndEmpfehlung()
     }
 
     fun neuTask(
@@ -300,37 +605,38 @@ class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
         hilfsmittel: List<String>, anleitung: String
     ) = viewModelScope.launch {
         repo.neuTask(titel, raum, intervall, dauerMin, hilfsmittel, anleitung, "manuell")
-        _stats.value = repo.stats()
+        aktualisiereStatsUndEmpfehlung()
     }
 
     fun fotoAufgabeUebernehmen(a: FotoAufgabe, raum: String) = viewModelScope.launch {
-        val intervall = if (com.putzplan.app.logic.Konstanten.istGueltigesIntervall(a.intervall))
-            a.intervall else "woechentlich"
+        val intervall = if (Konstanten.istGueltigesIntervall(a.intervall)) a.intervall else "woechentlich"
         val ok = repo.neuTask(a.titel, raum, intervall, a.dauerMin, a.hilfsmittel, a.anleitung, "foto")
         if (ok) {
             _uebernommeneFotoTitel.value = _uebernommeneFotoTitel.value + a.titel
-            _stats.value = repo.stats()
+            aktualisiereStatsUndEmpfehlung()
+            zeigeSnackbar("„${a.titel}“ in $raum übernommen")
         }
     }
 
     fun fotoAufgabenAlleUebernehmen(aufgaben: List<FotoAufgabe>, raum: String) = viewModelScope.launch {
         val bereits = _uebernommeneFotoTitel.value
-        val vorhanden = taskTitel.value
+        val vorhandeneTasks = alleTasks.value
         val neuUebernommen = mutableSetOf<String>()
         for (a in aufgaben) {
-            if (a.titel in bereits || a.titel.trim().lowercase() in vorhanden) continue
-            val intervall = if (com.putzplan.app.logic.Konstanten.istGueltigesIntervall(a.intervall))
-                a.intervall else "woechentlich"
+            if (a.titel in bereits) continue
+            if (DuplikatErkennung.istDuplikat(a.titel, raum, vorhandeneTasks)) continue
+            val intervall = if (Konstanten.istGueltigesIntervall(a.intervall)) a.intervall else "woechentlich"
             val ok = repo.neuTask(a.titel, raum, intervall, a.dauerMin, a.hilfsmittel, a.anleitung, "foto")
             if (ok) neuUebernommen += a.titel
         }
         if (neuUebernommen.isNotEmpty()) {
             _uebernommeneFotoTitel.value = bereits + neuUebernommen
-            _stats.value = repo.stats()
+            aktualisiereStatsUndEmpfehlung()
+            zeigeSnackbar("${neuUebernommen.size} Aufgabe(n) in $raum übernommen")
         }
     }
 
-    // 2.6 — KI-Assistent für Aufgaben-Details im Neu-Dialog
+    // 2.6 / 2.7 — KI-Assistent für Aufgaben-Details inkl. bestehender Nutzerräume
     fun kiAufgabeErgaenzen(
         titel: String,
         raum: String?,
@@ -341,30 +647,83 @@ class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
             onErgebnis(Result.failure(IllegalStateException("Kein Mistral API-Key gesetzt.")))
             return@launch
         }
-        val res = MistralVisionClient(key).ergaenzeAufgabe(titel.trim(), raum?.trim())
+        val res = MistralVisionClient(key).ergaenzeAufgabe(
+            titel = titel.trim(),
+            raum = raum?.trim(),
+            vorhandeneRaeume = raeume.value
+        )
         onErgebnis(res)
     }
 
+    // 2.7 — Off-Main-Thread Foto-Pipeline via BildKonverter + vollauflösende Kamera
+    fun erstelleKameraZiel(): Pair<Uri, File> =
+        BildKonverter.erstelleKameraDateiUri(getApplication())
+
+    fun fotoAusKameraDateiHinzufuegen(datei: File, onErgebnis: (Boolean) -> Unit = {}) = viewModelScope.launch {
+        if (_ausgewaehlteFotos.value.size >= 8) {
+            datei.delete()
+            onErgebnis(false)
+            return@launch
+        }
+        val bytes = BildKonverter.verarbeiteDatei(datei, loeschenDanach = true)
+        if (bytes != null && _ausgewaehlteFotos.value.size < 8) {
+            _ausgewaehlteFotos.value = _ausgewaehlteFotos.value + bytes
+            onErgebnis(true)
+        } else {
+            onErgebnis(false)
+        }
+    }
+
+    fun fotoAusUriHinzufuegen(uri: Uri, onErgebnis: (Boolean) -> Unit = {}) = viewModelScope.launch {
+        if (_ausgewaehlteFotos.value.size >= 8) {
+            onErgebnis(false)
+            return@launch
+        }
+        val bytes = BildKonverter.verarbeiteUri(getApplication(), uri)
+        if (bytes != null && _ausgewaehlteFotos.value.size < 8) {
+            _ausgewaehlteFotos.value = _ausgewaehlteFotos.value + bytes
+            onErgebnis(true)
+        } else {
+            onErgebnis(false)
+        }
+    }
+
+    fun fotoAusBitmapHinzufuegen(bmp: Bitmap, onErgebnis: (Boolean) -> Unit = {}) = viewModelScope.launch {
+        if (_ausgewaehlteFotos.value.size >= 8) {
+            onErgebnis(false)
+            return@launch
+        }
+        val bytes = BildKonverter.normalisiereBitmap(bmp)
+        if (_ausgewaehlteFotos.value.size < 8) {
+            _ausgewaehlteFotos.value = _ausgewaehlteFotos.value + bytes
+            onErgebnis(true)
+        } else {
+            onErgebnis(false)
+        }
+    }
+
+    // Abwärtskompatible Wrapper für bestehende Aufrufer (Off-Main-Thread)
     fun fotoHinzufuegenBitmap(bmp: Bitmap): Boolean {
-        val liste = _ausgewaehlteFotos.value
-        if (liste.size >= 8) return false
-        val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
-        val bytes = out.toByteArray()
-        _ausgewaehlteFotos.value = liste + runCatching { downsample(bytes) }.getOrDefault(bytes)
+        if (_ausgewaehlteFotos.value.size >= 8) return false
+        fotoAusBitmapHinzufuegen(bmp)
         return true
     }
 
     fun fotoHinzufuegen(bytes: ByteArray): Boolean {
-        if (!dekodierbar(bytes)) return false
-        val liste = _ausgewaehlteFotos.value
-        if (liste.size >= 8) return false
-        _ausgewaehlteFotos.value = liste + runCatching { downsample(bytes) }.getOrDefault(bytes)
+        if (_ausgewaehlteFotos.value.size >= 8 || bytes.isEmpty()) return false
+        viewModelScope.launch {
+            val normalisiert = BildKonverter.normalisiereBildBytes(bytes) ?: return@launch
+            if (_ausgewaehlteFotos.value.size < 8) {
+                _ausgewaehlteFotos.value = _ausgewaehlteFotos.value + normalisiert
+            }
+        }
         return true
     }
 
     fun fotoEntfernen(index: Int) {
-        _ausgewaehlteFotos.value = _ausgewaehlteFotos.value.toMutableList().also { it.removeAt(index) }
+        val aktuell = _ausgewaehlteFotos.value
+        if (index !in aktuell.indices) return
+        _ausgewaehlteFotos.value = aktuell.toMutableList().also { it.removeAt(index) }
     }
 
     fun fotosLeeren() {
@@ -391,71 +750,51 @@ class PutzplanViewModel(app: Application) : AndroidViewModel(app) {
                 )
                 return@launch
             }
-            val dataUrls = images.mapNotNull { runCatching { zuDataUrl(it) }.getOrNull() }
+            val dataUrls = images.mapNotNull { runCatching { BildKonverter.zuDataUrl(it) }.getOrNull() }
             if (dataUrls.isEmpty()) {
                 _fotoAnalyse.value = FotoAnalyseUi.Fehler(
-                    "Keines der ausgew\u00e4hlten Bilder konnte gelesen werden."
+                    "Keines der ausgewählten Bilder konnte gelesen werden."
                 )
                 return@launch
             }
-            val bisherJson = repo.letzteFotoErkenntnis(raum)?.analyseJson
+            val bekannteRaeume = raeume.value
+            val expliziterRaum = raum.trim().takeIf {
+                it.isNotEmpty() && !it.equals("Automatisch", ignoreCase = true)
+            }
+            // Vorherige Erkenntnis nur abrufen, wenn ein konkreter Raum gewählt wurde
+            val bisherJson = expliziterRaum?.let { repo.letzteFotoErkenntnis(it)?.analyseJson }
             val bisher = if (bisherJson != null && bisherJson != "ok") {
                 runCatching {
-                    val a = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
-                        .decodeFromString<com.putzplan.app.net.FotoAnalyse>(bisherJson)
+                    val a = json.decodeFromString<FotoAnalyse>(bisherJson)
                     buildString {
                         appendLine("Raum: ${a.raum}")
                         a.beobachtungen.forEach { appendLine("- $it") }
                     }
                 }.getOrNull()
             } else null
-            MistralVisionClient(_apiKey.value).analysiereFotos(raum, dataUrls, bisher).fold(
+
+            MistralVisionClient(_apiKey.value).analysiereFotos(
+                raum = expliziterRaum ?: "Automatisch",
+                imageDataUrls = dataUrls,
+                bisherigeObjekte = bisher,
+                vorhandeneRaeume = bekannteRaeume
+            ).fold(
                 onSuccess = { analyse ->
+                    val zielRaum = FotoPrompt.loeseZielRaum(analyse.raum, expliziterRaum, bekannteRaeume)
                     repo.fotoErkenntnisSpeichern(
-                        raum, "mistral-vision",
-                        kotlinx.serialization.json.Json.encodeToString(
-                            com.putzplan.app.net.FotoAnalyse.serializer(), analyse
-                        )
+                        zielRaum, "mistral-vision",
+                        json.encodeToString(FotoAnalyse.serializer(), analyse)
                     )
-                    _stats.value = repo.stats()
-                    // 2.2: Analyse wirkt sich direkt auf den Plan aus
-                    _fotoPlanHinweis.value = repo.fotoAufPlanAnwenden(raum, analyse)
-                    _fotoAnalyse.value = FotoAnalyseUi.Ergebnis(raum, analyse)
+                    // 2.7: Selektive Foto→Plan-Kopplung mit real aufgelöstem Zielraum
+                    _fotoPlanHinweis.value = repo.fotoAufPlanAnwenden(zielRaum, analyse, bekannteRaeume)
+                    aktualisiereStatsUndEmpfehlung()
+                    _fotoAnalyse.value = FotoAnalyseUi.Ergebnis(zielRaum, analyse)
                 },
                 onFailure = { e ->
                     _fotoAnalyse.value = FotoAnalyseUi.Fehler(e.message ?: "Unbekannter Fehler")
                 }
             )
         }
-    }
-
-    fun dekodierbar(bytes: ByteArray): Boolean =
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size) != null
-
-    private fun downsample(bytes: ByteArray): ByteArray {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        val sample = generateSequence(1) { it * 2 }
-            .takeWhile { it <= 8 }
-            .lastOrNull { bounds.outWidth / it >= 512 && bounds.outHeight / it >= 512 } ?: 1
-        val opts = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return bytes
-        val skaliert = Bitmap.createScaledBitmap(bmp, 1024,
-            (1024.0 * bmp.height / bmp.width.coerceAtLeast(1)).toInt().coerceAtLeast(1), true)
-        val out = ByteArrayOutputStream()
-        skaliert.compress(Bitmap.CompressFormat.JPEG, 80, out)
-        return out.toByteArray()
-    }
-
-    private fun zuDataUrl(bytes: ByteArray): String {
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-            ?: throw IllegalArgumentException("Bild konnte nicht dekodiert werden")
-        val hoehe = (1024.0 * bmp.height / bmp.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
-        val skaliert = Bitmap.createScaledBitmap(bmp, 1024, hoehe, true)
-        val out = ByteArrayOutputStream()
-        skaliert.compress(Bitmap.CompressFormat.JPEG, 85, out)
-        val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-        return "data:image/jpeg;base64,$b64"
     }
 }
 
