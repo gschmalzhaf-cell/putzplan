@@ -1,0 +1,270 @@
+{
+  "formatVersion": 1,
+  "database": {
+    "version": 3,
+    "identityHash": "538856713090c3f493643455d29c7441",
+    "entities": [
+      {
+        "tableName": "tasks",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` TEXT NOT NULL, `titel` TEXT NOT NULL, `raum` TEXT NOT NULL, `intervall` TEXT NOT NULL, `dauerMin` INTEGER NOT NULL, `hilfsmittel` TEXT NOT NULL, `anleitung` TEXT NOT NULL, `erstelltAm` INTEGER NOT NULL, `erstelltAus` TEXT NOT NULL, `erledigt` INTEGER NOT NULL, `uebersprungen` INTEGER NOT NULL, `letzteDauerMin` INTEGER, `durchschnittDauerMin` INTEGER, `letzterAbschluss` INTEGER, `naechstesFaellig` INTEGER NOT NULL, `intervallVorschlag` TEXT, `vorschlagBegruendung` TEXT, PRIMARY KEY(`id`))",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "titel",
+            "columnName": "titel",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "raum",
+            "columnName": "raum",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "intervall",
+            "columnName": "intervall",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dauerMin",
+            "columnName": "dauerMin",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "hilfsmittel",
+            "columnName": "hilfsmittel",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "anleitung",
+            "columnName": "anleitung",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "erstelltAm",
+            "columnName": "erstelltAm",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "erstelltAus",
+            "columnName": "erstelltAus",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "erledigt",
+            "columnName": "erledigt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "uebersprungen",
+            "columnName": "uebersprungen",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "letzteDauerMin",
+            "columnName": "letzteDauerMin",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "durchschnittDauerMin",
+            "columnName": "durchschnittDauerMin",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "letzterAbschluss",
+            "columnName": "letzterAbschluss",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "naechstesFaellig",
+            "columnName": "naechstesFaellig",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "intervallVorschlag",
+            "columnName": "intervallVorschlag",
+            "affinity": "TEXT"
+          },
+          {
+            "fieldPath": "vorschlagBegruendung",
+            "columnName": "vorschlagBegruendung",
+            "affinity": "TEXT"
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": false,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "idx_tasks_raum",
+            "unique": false,
+            "columnNames": [
+              "raum"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_tasks_raum` ON `${TABLE_NAME}` (`raum`)"
+          },
+          {
+            "name": "idx_tasks_faellig",
+            "unique": false,
+            "columnNames": [
+              "naechstesFaellig"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_tasks_faellig` ON `${TABLE_NAME}` (`naechstesFaellig`)"
+          }
+        ]
+      },
+      {
+        "tableName": "history",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `taskId` TEXT NOT NULL, `titel` TEXT NOT NULL, `raum` TEXT NOT NULL, `aktion` TEXT NOT NULL, `dauerMin` INTEGER, `zeitpunkt` INTEGER NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "taskId",
+            "columnName": "taskId",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "titel",
+            "columnName": "titel",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "raum",
+            "columnName": "raum",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "aktion",
+            "columnName": "aktion",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "dauerMin",
+            "columnName": "dauerMin",
+            "affinity": "INTEGER"
+          },
+          {
+            "fieldPath": "zeitpunkt",
+            "columnName": "zeitpunkt",
+            "affinity": "INTEGER",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "idx_history_taskId",
+            "unique": false,
+            "columnNames": [
+              "taskId"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_history_taskId` ON `${TABLE_NAME}` (`taskId`)"
+          },
+          {
+            "name": "idx_history_aktion_zeitpunkt",
+            "unique": false,
+            "columnNames": [
+              "aktion",
+              "zeitpunkt"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_history_aktion_zeitpunkt` ON `${TABLE_NAME}` (`aktion`, `zeitpunkt`)"
+          }
+        ]
+      },
+      {
+        "tableName": "foto_erkenntnisse",
+        "createSql": "CREATE TABLE IF NOT EXISTS `${TABLE_NAME}` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `raum` TEXT NOT NULL, `model` TEXT NOT NULL, `zeitpunkt` INTEGER NOT NULL, `analyseJson` TEXT NOT NULL)",
+        "fields": [
+          {
+            "fieldPath": "id",
+            "columnName": "id",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "raum",
+            "columnName": "raum",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "model",
+            "columnName": "model",
+            "affinity": "TEXT",
+            "notNull": true
+          },
+          {
+            "fieldPath": "zeitpunkt",
+            "columnName": "zeitpunkt",
+            "affinity": "INTEGER",
+            "notNull": true
+          },
+          {
+            "fieldPath": "analyseJson",
+            "columnName": "analyseJson",
+            "affinity": "TEXT",
+            "notNull": true
+          }
+        ],
+        "primaryKey": {
+          "autoGenerate": true,
+          "columnNames": [
+            "id"
+          ]
+        },
+        "indices": [
+          {
+            "name": "idx_foto_raum_zeitpunkt",
+            "unique": false,
+            "columnNames": [
+              "raum",
+              "zeitpunkt"
+            ],
+            "orders": [],
+            "createSql": "CREATE INDEX IF NOT EXISTS `idx_foto_raum_zeitpunkt` ON `${TABLE_NAME}` (`raum`, `zeitpunkt`)"
+          }
+        ]
+      }
+    ],
+    "setupQueries": [
+      "CREATE TABLE IF NOT EXISTS room_master_table (id INTEGER PRIMARY KEY,identity_hash TEXT)",
+      "INSERT OR REPLACE INTO room_master_table (id,identity_hash) VALUES(42, '538856713090c3f493643455d29c7441')"
+    ]
+  }
+}

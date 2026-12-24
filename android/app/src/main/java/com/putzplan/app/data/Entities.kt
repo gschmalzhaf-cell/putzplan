@@ -1,9 +1,16 @@
 package com.putzplan.app.data
 
 import androidx.room.Entity
+import androidx.room.Index
 import androidx.room.PrimaryKey
 
-@Entity(tableName = "tasks")
+@Entity(
+    tableName = "tasks",
+    indices = [
+        Index(value = ["raum"], name = "idx_tasks_raum"),
+        Index(value = ["naechstesFaellig"], name = "idx_tasks_faellig")
+    ]
+)
 data class Task(
     @PrimaryKey val id: String,
     val titel: String,
@@ -25,7 +32,13 @@ data class Task(
     val vorschlagBegruendung: String? = null
 )
 
-@Entity(tableName = "history")
+@Entity(
+    tableName = "history",
+    indices = [
+        Index(value = ["taskId"], name = "idx_history_taskId"),
+        Index(value = ["aktion", "zeitpunkt"], name = "idx_history_aktion_zeitpunkt")
+    ]
+)
 data class HistoryEntry(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val taskId: String,
@@ -36,7 +49,12 @@ data class HistoryEntry(
     val zeitpunkt: Long
 )
 
-@Entity(tableName = "foto_erkenntnisse")
+@Entity(
+    tableName = "foto_erkenntnisse",
+    indices = [
+        Index(value = ["raum", "zeitpunkt"], name = "idx_foto_raum_zeitpunkt")
+    ]
+)
 data class FotoErkenntnis(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
     val raum: String,

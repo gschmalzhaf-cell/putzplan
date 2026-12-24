@@ -9,18 +9,29 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [Task::class, HistoryEntry::class, FotoErkenntnis::class],
-    version = 2,
-    exportSchema = false
+    version = 3,
+    exportSchema = true
 )
 abstract class PutzplanDatabase : RoomDatabase() {
     abstract fun dao(): PutzplanDao
 
     companion object {
         // v2: Lern-Felder fuer adaptive Intervall-Vorschlaege
-        private val MIGRATION_1_2 = object : Migration(1, 2) {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE tasks ADD COLUMN intervallVorschlag TEXT")
                 db.execSQL("ALTER TABLE tasks ADD COLUMN vorschlagBegruendung TEXT")
+            }
+        }
+
+        // v3: Performance-Indizes fuer Aufgaben, Verlauf und Foto-Erkenntnisse
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_tasks_raum` ON `tasks` (`raum`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_tasks_faellig` ON `tasks` (`naechstesFaellig`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_history_taskId` ON `history` (`taskId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_history_aktion_zeitpunkt` ON `history` (`aktion`, `zeitpunkt`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `idx_foto_raum_zeitpunkt` ON `foto_erkenntnisse` (`raum`, `zeitpunkt`)")
             }
         }
 
@@ -34,7 +45,7 @@ abstract class PutzplanDatabase : RoomDatabase() {
                     PutzplanDatabase::class.java,
                     "putzplan.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build().also { INSTANCE = it }
             }
     }

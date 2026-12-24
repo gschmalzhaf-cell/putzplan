@@ -26,7 +26,7 @@ echo
 echo "Veröffentlicht: $(date -u '+%d.%m.%Y')"
 echo
 echo "### Downloads"
-echo "- \`putzplan-${VERSION}.apk\` (signierte Release-APK)"
+echo "- \`putzplan-v${VERSION}.apk\` (signierte Release-APK)"
 echo
 
 group() {

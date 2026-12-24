@@ -7,7 +7,7 @@ on:
 
 jobs:
   android:
-    name: Android-App (assembleDebug)
+    name: Android-App (Tests & assembleDebug)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -21,13 +21,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Gradle 9.8.2 einrichten
+      - name: Gradle 9.9.4 einrichten
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: "9.8.2"
+          gradle-version: "9.9.4"
 
       - name: Gradle-Wrapper generieren
-        run: gradle wrapper --gradle-version 9.8.2 --no-validate-url
+        run: gradle wrapper --gradle-version 9.9.4 --no-validate-url
+
+      - name: Unit-Tests ausführen
+        run: ./gradlew testDebugUnitTest --stacktrace
 
       - name: Debug-APK bauen
         run: ./gradlew assembleDebug --stacktrace
